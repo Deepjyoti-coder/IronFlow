@@ -1,5 +1,6 @@
-import { env } from "cloudflare:workers";
+import { getAppDb } from "../../../../lib/db";
 import {
+  DB_UNAVAILABLE_MESSAGE,
   ensureAuthSchema,
   getAuthenticatedUser,
   getWorkspaceOwnerRow,
@@ -9,10 +10,10 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const db = env.DB;
+    const db = getAppDb();
     if (!db) {
       return Response.json(
-        { error: "Database unavailable" },
+        { error: DB_UNAVAILABLE_MESSAGE },
         { status: 503, headers: { "Cache-Control": "no-store" } }
       );
     }

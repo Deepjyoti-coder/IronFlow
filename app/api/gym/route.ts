@@ -1,5 +1,6 @@
-import { env } from "cloudflare:workers";
+import { getAppDb, type AppDatabase } from "../../../lib/db";
 import {
+  DB_UNAVAILABLE_MESSAGE,
   ensureWorkspace,
   getAuthenticatedUser,
   isSameOriginRequest,
@@ -24,7 +25,7 @@ type WorkspaceRow = {
 };
 
 type GymContext = {
-  db: D1Database;
+  db: AppDatabase;
   row: WorkspaceRow;
   data: Workspace;
   owner: boolean;
@@ -102,8 +103,8 @@ async function context(): Promise<
   const user = await getAuthenticatedUser();
   if (!user) return { error: response({ error: "Sign in to continue" }, 401) };
 
-  const db = env.DB;
-  if (!db) return { error: response({ error: "Database unavailable" }, 503) };
+  const db = getAppDb();
+  if (!db) return { error: response({ error: DB_UNAVAILABLE_MESSAGE }, 503) };
 
   const row = await ensureWorkspace(db, user.userId);
   if (!row) {
@@ -408,14 +409,12 @@ export async function POST(request: Request) {
         fail("Action not supported");
     }
 
-    const updated = await db
-      .prepare(
-        "UPDATE workspaces SET data = ?, revision = revision + 1 WHERE id = ? AND revision = ?"
-      )
-      .bind(JSON.stringify(data), "gym", row.revision)
-      .run();
+    const updated = await db.run(
+      "UPDATE workspaces SET data = ?, revision = revision + 1 WHERE id = ? AND revision = ?",
+      [JSON.stringify(data), "gym", row.revision]
+    );
 
-    if (!updated.meta.changes) {
+    if (!updated.changes) {
       return response(
         { error: "Another update occurred. Refresh and retry." },
         409

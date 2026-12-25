@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { getAppDb } from "../../../../lib/db";
 import {
   buildClearSessionCookie,
   getSessionCookieToken,
@@ -18,7 +18,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = env.DB;
+    const db = getAppDb();
     const token = await getSessionCookieToken();
     if (db && token) {
       await revokeSessionToken(db, token);

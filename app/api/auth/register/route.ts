@@ -1,5 +1,6 @@
-import { env } from "cloudflare:workers";
+import { getAppDb } from "../../../../lib/db";
 import {
+  DB_UNAVAILABLE_MESSAGE,
   buildSessionCookie,
   createSession,
   ensureAuthSchema,
@@ -27,8 +28,8 @@ export async function POST(request: Request) {
       return json({ error: "Cross-origin requests are not allowed." }, 403);
     }
 
-    const db = env.DB;
-    if (!db) return json({ error: "Database unavailable" }, 503);
+    const db = getAppDb();
+    if (!db) return json({ error: DB_UNAVAILABLE_MESSAGE }, 503);
 
     let body: Record<string, unknown>;
     try {
@@ -52,15 +53,18 @@ export async function POST(request: Request) {
       return json({ error: "Enter a valid email address." }, 400);
     }
     if (password.length < 8 || password.length > 128) {
-      return json({ error: "Password must be between 8 and 128 characters." }, 400);
+      return json(
+        { error: "Password must be between 8 and 128 characters." },
+        400
+      );
     }
 
     await ensureAuthSchema(db);
 
-    const existingUser = await db
-      .prepare("SELECT id FROM users WHERE email = ?")
-      .bind(email)
-      .first<{ id: string }>();
+    const existingUser = await db.first<{ id: string }>(
+      "SELECT id FROM users WHERE email = ?",
+      [email]
+    );
     if (existingUser) {
       return json(
         { error: "An account with this email already exists. Please sign in." },
@@ -89,26 +93,21 @@ export async function POST(request: Request) {
     const passwordHash = await hashPassword(password);
     const createdAt = new Date().toISOString();
 
-    await db
-      .prepare(
-        "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)"
-      )
-      .bind(userId, email, name, passwordHash, createdAt)
-      .run();
+    await db.run(
+      "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+      [userId, email, name, passwordHash, createdAt]
+    );
 
-    // If this is the first user, initialize the gym workspace with them as owner.
     const workspace = existingWorkspace ?? (await ensureWorkspace(db, userId));
     const role = workspace && workspace.owner === userId ? "admin" : "member";
 
-    // Guard against concurrent first-user registration race: if another user won ownership
-    // and didn't invite this email, roll back the uninvited user row.
     if (role === "member" && workspace) {
       const workspaceData = parseWorkspace(workspace.data);
       const invited = workspaceData.live.members.some(
         (m) => m.email && m.email.toLowerCase() === email
       );
       if (!invited) {
-        await db.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
+        await db.run("DELETE FROM users WHERE id = ?", [userId]);
         return json(
           {
             error:

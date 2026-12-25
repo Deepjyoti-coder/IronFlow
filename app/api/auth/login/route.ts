@@ -1,5 +1,6 @@
-import { env } from "cloudflare:workers";
+import { getAppDb } from "../../../../lib/db";
 import {
+  DB_UNAVAILABLE_MESSAGE,
   buildSessionCookie,
   createSession,
   ensureAuthSchema,
@@ -25,8 +26,8 @@ export async function POST(request: Request) {
       return json({ error: "Cross-origin requests are not allowed." }, 403);
     }
 
-    const db = env.DB;
-    if (!db) return json({ error: "Database unavailable" }, 503);
+    const db = getAppDb();
+    if (!db) return json({ error: DB_UNAVAILABLE_MESSAGE }, 503);
 
     let body: Record<string, unknown>;
     try {
@@ -48,10 +49,14 @@ export async function POST(request: Request) {
 
     await ensureAuthSchema(db);
 
-    const user = await db
-      .prepare("SELECT id, email, name, password_hash FROM users WHERE email = ?")
-      .bind(email)
-      .first<{ id: string; email: string; name: string; password_hash: string }>();
+    const user = await db.first<{
+      id: string;
+      email: string;
+      name: string;
+      password_hash: string;
+    }>("SELECT id, email, name, password_hash FROM users WHERE email = ?", [
+      email,
+    ]);
 
     if (!user) {
       return json({ error: "Invalid email or password." }, 401);

@@ -894,6 +894,14 @@ export default function Home() {
           if (authRes.ok) {
             setAuthStatus((await authRes.json()) as AuthStatus);
           } else {
+            const authErr = (await authRes.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            if (authRes.status === 503 && authErr.error) {
+              setUnauthenticated(false);
+              setError(authErr.error);
+              return;
+            }
             setAuthStatus({ user: null, hasOwner: true, isOwner: false });
           }
         } catch {
@@ -934,6 +942,16 @@ export default function Home() {
             const authRes = await fetch("/api/auth/me", { cache: "no-store" });
             if (authRes.ok) {
               nextAuth = (await authRes.json()) as AuthStatus;
+            } else if (authRes.status === 503) {
+              const authErr = (await authRes.json().catch(() => ({}))) as {
+                error?: string;
+              };
+              if (authErr.error && active) {
+                setData(null);
+                setUnauthenticated(false);
+                setError(authErr.error);
+                return;
+              }
             }
           } catch {}
           if (!active) return;

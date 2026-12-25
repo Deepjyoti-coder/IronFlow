@@ -1,6 +1,6 @@
-import { env } from "cloudflare:workers";
 import { cookies, headers } from "next/headers";
 import { getChatGPTUser } from "../app/chatgpt-auth";
+import { getAppDb, resetSchemaCache, type AppDatabase } from "./db";
 import { emptyState, type Workspace } from "./gym";
 
 export type AuthUser = {
@@ -12,69 +12,18 @@ export type AuthUser = {
 };
 
 export const SESSION_COOKIE_NAME = "ironflow_session";
+export const DB_UNAVAILABLE_MESSAGE =
+  "Database not configured. On Vercel, connect a PostgreSQL database (DATABASE_URL or POSTGRES_URL) and redeploy.";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const PBKDF2_ITERATIONS = 100_000;
 const WORKSPACE_ID = "gym";
 
-let schemaReady = false;
-let schemaReadyPromise: Promise<void> | null = null;
-
-function getDatabase(): D1Database | null {
-  return env.DB ?? null;
-}
-
 export function resetAuthSchemaCache(): void {
-  schemaReady = false;
-  schemaReadyPromise = null;
+  resetSchemaCache();
 }
 
-export async function ensureAuthSchema(db: D1Database): Promise<void> {
-  if (schemaReady) return;
-  if (!schemaReadyPromise) {
-    schemaReadyPromise = db
-      .batch([
-        db.prepare(
-          `CREATE TABLE IF NOT EXISTS workspaces (
-            id text PRIMARY KEY NOT NULL,
-            owner text NOT NULL,
-            data text NOT NULL,
-            revision integer DEFAULT 0 NOT NULL
-          )`
-        ),
-        db.prepare(
-          `CREATE TABLE IF NOT EXISTS users (
-            id text PRIMARY KEY NOT NULL,
-            email text NOT NULL UNIQUE,
-            name text NOT NULL,
-            password_hash text NOT NULL,
-            created_at text NOT NULL
-          )`
-        ),
-        db.prepare(
-          `CREATE TABLE IF NOT EXISTS sessions (
-            token_hash text PRIMARY KEY NOT NULL,
-            user_id text NOT NULL,
-            expires_at integer NOT NULL,
-            created_at text NOT NULL,
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-          )`
-        ),
-        db.prepare(
-          `CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id)`
-        ),
-        db.prepare(
-          `CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON sessions (expires_at)`
-        ),
-      ])
-      .then(() => {
-        schemaReady = true;
-      })
-      .catch((error) => {
-        schemaReadyPromise = null;
-        throw error;
-      });
-  }
-  await schemaReadyPromise;
+export async function ensureAuthSchema(db: AppDatabase): Promise<void> {
+  await db.ensureSchema();
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -93,7 +42,10 @@ function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
 function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  return btoa(binary)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
 }
 
 function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -144,7 +96,11 @@ export async function verifyPassword(
   const parts = storedHash.split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
   const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > 100_000) {
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < 10_000 ||
+    iterations > 100_000
+  ) {
     return false;
   }
   const salt = hexToBytes(parts[2]);
@@ -221,7 +177,7 @@ export function buildClearSessionCookie(secure: boolean): string {
 }
 
 export async function createSession(
-  db: D1Database,
+  db: AppDatabase,
   userId: string
 ): Promise<{ token: string; expiresAt: number }> {
   await ensureAuthSchema(db);
@@ -230,64 +186,68 @@ export async function createSession(
   const now = Date.now();
   const expiresAt = now + SESSION_TTL_SECONDS * 1000;
 
-  await db.batch([
-    db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
-    db
-      .prepare(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)"
-      )
-      .bind(tokenHash, userId, expiresAt, new Date(now).toISOString()),
-  ]);
+  await db.run("DELETE FROM sessions WHERE expires_at <= ?", [now]);
+  await db.run(
+    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+    [tokenHash, userId, expiresAt, new Date(now).toISOString()]
+  );
 
   return { token, expiresAt };
 }
 
 export async function revokeSessionToken(
-  db: D1Database,
+  db: AppDatabase,
   token: string | undefined
 ): Promise<void> {
   if (!token) return;
   await ensureAuthSchema(db);
   const tokenHash = await sha256Hex(token);
-  await db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+  await db.run("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
 }
 
-export async function getWorkspaceOwnerRow(db: D1Database): Promise<{
+export async function getWorkspaceOwnerRow(db: AppDatabase): Promise<{
   owner: string;
   data: string;
   revision: number;
 } | null> {
   await ensureAuthSchema(db);
-  return db
-    .prepare("SELECT owner, data, revision FROM workspaces WHERE id = ?")
-    .bind(WORKSPACE_ID)
-    .first<{ owner: string; data: string; revision: number }>();
+  const row = await db.first<{
+    owner: string;
+    data: string;
+    revision: number | string;
+  }>("SELECT owner, data, revision FROM workspaces WHERE id = ?", [
+    WORKSPACE_ID,
+  ]);
+  if (!row) return null;
+  return {
+    owner: row.owner,
+    data: row.data,
+    revision: Number(row.revision),
+  };
 }
 
 export async function ensureWorkspace(
-  db: D1Database,
+  db: AppDatabase,
   ownerId: string
 ): Promise<{ owner: string; data: string; revision: number } | null> {
   await ensureAuthSchema(db);
   let row = await getWorkspaceOwnerRow(db);
   if (!row) {
-    await db
-      .prepare(
-        "INSERT OR IGNORE INTO workspaces (id, owner, data, revision) VALUES (?, ?, ?, 0)"
-      )
-      .bind(
+    await db.run(
+      "INSERT INTO workspaces (id, owner, data, revision) VALUES (?, ?, ?, 0) ON CONFLICT (id) DO NOTHING",
+      [
         WORKSPACE_ID,
         ownerId,
-        JSON.stringify({ live: emptyState() } satisfies Workspace)
-      )
-      .run();
+        JSON.stringify({ live: emptyState() } satisfies Workspace),
+      ]
+    );
     row = await getWorkspaceOwnerRow(db);
   }
   return row;
 }
 
 export async function getAuthenticatedUser(): Promise<AuthUser | null> {
-  const db = getDatabase();
+  const db = getAppDb();
   const cookieStore = await cookies();
   const sessionToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
 
@@ -295,17 +255,20 @@ export async function getAuthenticatedUser(): Promise<AuthUser | null> {
     await ensureAuthSchema(db);
     const tokenHash = await sha256Hex(sessionToken);
     const now = Date.now();
-    const row = await db
-      .prepare(
-        `SELECT u.id, u.email, u.name, s.expires_at
-         FROM sessions s
-         INNER JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ?`
-      )
-      .bind(tokenHash)
-      .first<{ id: string; email: string; name: string; expires_at: number }>();
+    const row = await db.first<{
+      id: string;
+      email: string;
+      name: string;
+      expires_at: number | string;
+    }>(
+      `SELECT u.id, u.email, u.name, s.expires_at
+       FROM sessions s
+       INNER JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`,
+      [tokenHash]
+    );
 
-    if (row && row.expires_at > now) {
+    if (row && Number(row.expires_at) > now) {
       return {
         userId: row.id,
         email: row.email,
@@ -315,8 +278,8 @@ export async function getAuthenticatedUser(): Promise<AuthUser | null> {
       };
     }
 
-    if (row && row.expires_at <= now) {
-      await db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+    if (row && Number(row.expires_at) <= now) {
+      await db.run("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
     }
   }
 
